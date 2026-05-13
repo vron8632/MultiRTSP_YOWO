@@ -1,0 +1,9 @@
+rtsp://admin:JJhb@2026@172.16.1.20:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.21:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.22:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.23:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.24:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.25:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.26:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.27:554/Streaming/Channels/102
+rtsp://admin:JJhb@2026@172.16.1.28:554/Streaming/Channels/102

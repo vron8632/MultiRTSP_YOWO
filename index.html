@@ -1,0 +1,438 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>RTSP WebRTC — 9路监控</title>
+<style>
+/* ============================================================
+   Reset & Base
+   ============================================================ */
+*, *::before, *::after { margin:0; padding:0; box-sizing:border-box; }
+
+:root {
+  --bg:        #08080c;
+  --cell-bg:   #0e0e14;
+  --border:    #1a1a28;
+  --text:      #c8c8d0;
+  --text-dim:  #606070;
+  --green:     #00e676;
+  --green-dim: rgba(0,230,118,0.18);
+  --amber:     #ffab00;
+  --red:       #ff1744;
+  --header-h:  28px;
+  --gap:       2px;
+  --font-mono: 'Courier New', 'Source Code Pro', 'Cascadia Code', monospace;
+}
+
+html, body {
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.3;
+  /* subtle radial vignette */
+  background-image: radial-gradient(ellipse at 50% 50%, #0c0c16 0%, #06060a 100%);
+}
+
+/* ============================================================
+   Header
+   ============================================================ */
+#header {
+  height: var(--header-h);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 8px;
+  background: rgba(0,0,0,0.6);
+  border-bottom: 1px solid var(--border);
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--text-dim);
+  user-select: none;
+  backdrop-filter: blur(4px);
+}
+#header .title { color:var(--text); }
+#header .title b { color:var(--green); font-weight:400; }
+#system-status { display:flex; align-items:center; gap:8px; }
+#system-status .dot {
+  width:6px; height:6px; border-radius:50%; background:var(--amber);
+  display:inline-block;
+}
+#system-status .dot.online { background:var(--green); box-shadow:0 0 4px var(--green); }
+#clock { color:var(--text-dim); min-width:48px; text-align:right; }
+
+/* ============================================================
+   Grid
+   ============================================================ */
+#grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  grid-template-rows: repeat(3, 1fr);
+  gap: var(--gap);
+  height: calc(100vh - var(--header-h));
+  padding: var(--gap);
+  background: #040408;
+}
+
+/* ============================================================
+   Cell
+   ============================================================ */
+.cell {
+  position: relative;
+  background: var(--cell-bg);
+  border: 1px solid var(--border);
+  overflow: hidden;
+  cursor: pointer;
+  transition: border-color 0.4s;
+}
+.cell:hover      { border-color: #2a2a3a; }
+.cell.active     { border-color: #1e2e1e; }
+.cell.fullscreen { border:none; }
+
+/* corner brackets */
+.cell::before, .cell::after {
+  content: '';
+  position: absolute;
+  width: 10px; height: 10px;
+  border-color: rgba(255,255,255,0.08);
+  border-style: solid;
+  pointer-events: none;
+  z-index: 3;
+  transition: border-color 0.4s;
+}
+.cell::before { top:4px; left:4px; border-width:1px 0 0 1px; }
+.cell::after  { bottom:4px; right:4px; border-width:0 1px 1px 0; }
+.cell.active::before,
+.cell.active::after { border-color: rgba(0,230,118,0.25); }
+
+/* scanline */
+.cell .scanline {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 2;
+  opacity: 0.04;
+  background: repeating-linear-gradient(
+    0deg,
+    transparent,
+    transparent 1px,
+    rgba(255,255,255,0.3) 1px,
+    rgba(255,255,255,0.3) 2px
+  );
+  animation: scan 8s linear infinite;
+}
+@keyframes scan { 0% { transform:translateY(0); } 100% { transform:translateY(4px); } }
+
+/* ============================================================
+   Video
+   ============================================================ */
+.cell video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  background: #06060c;
+}
+
+/* ============================================================
+   Overlay
+   ============================================================ */
+.cell .overlay {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 4;
+}
+
+/* camera label — bottom left */
+.cell .label {
+  position: absolute;
+  bottom: 5px;
+  left: 6px;
+  font-size: 10px;
+  color: rgba(255,255,255,0.5);
+  letter-spacing: 0.02em;
+  text-shadow: 0 0 4px rgba(0,0,0,0.8);
+}
+.cell.active .label { color: rgba(255,255,255,0.7); }
+
+/* status dot + fps — top right */
+.cell .status-bar {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.cell .status-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--amber);
+}
+.cell .status-dot.online {
+  background: var(--green);
+  box-shadow: 0 0 5px var(--green);
+  animation: pulse 2s ease-in-out infinite;
+}
+.cell .status-dot.offline { background: var(--red); }
+@keyframes pulse {
+  0%, 100% { box-shadow: 0 0 3px var(--green); }
+  50%      { box-shadow: 0 0 8px var(--green), 0 0 12px var(--green-dim); }
+}
+
+.cell .fps {
+  font-size: 9px;
+  color: var(--text-dim);
+  background: rgba(0,0,0,0.5);
+  padding: 1px 4px;
+  border-radius: 2px;
+}
+.cell.active .fps { color: rgba(255,255,255,0.4); }
+
+/* connecting placeholder */
+.cell .placeholder {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-dim);
+  font-size: 11px;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+.cell.active .placeholder { display:none; }
+
+/* fullscreen hint */
+.cell .fs-hint {
+  position: absolute;
+  bottom: 50%;
+  left: 50%;
+  transform: translate(-50%, 50%);
+  color: rgba(255,255,255,0.15);
+  font-size: 13px;
+  letter-spacing: 0.08em;
+  opacity: 0;
+  transition: opacity 0.3s;
+}
+.cell.fullscreen .fs-hint { opacity: 1; }
+</style>
+</head>
+<body>
+
+<!-- ============ Header ============ -->
+<header id="header">
+  <span class="title"><b>●</b> NVR · 9-Channel Live</span>
+  <span id="system-status">
+    <span class="dot" id="sys-dot"></span>
+    <span id="sys-text">connecting</span>
+    <span id="clock">--:--:--</span>
+  </span>
+</header>
+
+<!-- ============ Grid ============ -->
+<main id="grid"></main>
+
+<script>
+// ============================================================
+// Constants
+// ============================================================
+const CAMERAS = Array.from({length:9}, (_,i) => ({
+  ip:    `172.16.1.${20+i}`,
+  label: `cam-172.16.1.${20+i}`,
+}));
+
+const $  = id => document.getElementById(id);
+const $$ = (sel, root=document) => root.querySelectorAll(sel);
+
+// ============================================================
+// Grid setup
+// ============================================================
+const grid = $('grid');
+
+function createCell(idx) {
+  const cam = CAMERAS[idx];
+  const cell = document.createElement('div');
+  cell.className = 'cell';
+  cell.dataset.index = idx;
+  cell.dataset.label = cam.label;
+
+  cell.innerHTML = `
+    <div class="scanline"></div>
+    <video autoplay playsinline muted></video>
+    <div class="overlay">
+      <span class="label">${cam.label}</span>
+      <span class="status-bar">
+        <span class="status-dot offline" title="offline"></span>
+        <span class="fps">--</span>
+      </span>
+    </div>
+    <div class="placeholder">NO SIGNAL</div>
+    <div class="fs-hint">ESC TO EXIT</div>
+  `;
+
+  return cell;
+}
+
+// Pre-create all 9 cells
+for (let i = 0; i < 9; i++) {
+  grid.appendChild(createCell(i));
+}
+
+// ============================================================
+// Click → fullscreen
+// ============================================================
+grid.addEventListener('click', e => {
+  const cell = e.target.closest('.cell');
+  if (!cell) return;
+
+  if (document.fullscreenElement) {
+    document.exitFullscreen();
+  } else {
+    cell.requestFullscreen();
+  }
+});
+
+document.addEventListener('fullscreenchange', () => {
+  const fsEl = document.fullscreenElement;
+  $$('.cell').forEach(c => c.classList.toggle('fullscreen', c === fsEl));
+});
+
+// ESC also handled natively by Fullscreen API
+
+// ============================================================
+// System status helpers
+// ============================================================
+function setSystem(state, text) {
+  const dot = $('sys-dot');
+  const txt = $('sys-text');
+  dot.className = 'dot';
+  if (state === 'online')  dot.classList.add('online');
+  txt.textContent = text;
+}
+
+function updateCellStatus(label, data) {
+  const cell = document.querySelector(`.cell[data-label="${label}"]`);
+  if (!cell) return;
+
+  const dot = cell.querySelector('.status-dot');
+  const fps = cell.querySelector('.fps');
+
+  dot.className = 'status-dot';
+  if (data.state === 'online') {
+    dot.classList.add('online');
+    cell.classList.add('active');
+  } else if (data.state === 'reconnecting' || data.state === 'connecting') {
+    // keep amber (default)
+  } else {
+    dot.classList.add('offline');
+  }
+
+  fps.textContent = data.fps ? `${data.fps} FPS` : '--';
+}
+
+// ============================================================
+// Clock
+// ============================================================
+function updateClock() {
+  const now = new Date();
+  $('clock').textContent =
+    now.toTimeString().slice(0,8);
+}
+updateClock();
+setInterval(updateClock, 1000);
+
+// ============================================================
+// WebRTC connection
+// ============================================================
+let trackIdx = 0;
+
+async function connect() {
+  setSystem('connecting', 'connecting …');
+
+  const ws   = new WebSocket(`ws://${location.host}/ws`);
+  const pc   = new RTCPeerConnection({
+    iceServers: [{ urls: 'stun:stun.l.google.com:19302' }]
+  });
+
+  // ---- Track handler ----
+  pc.ontrack = e => {
+    const idx = trackIdx++;
+    const cell = grid.children[idx];
+    if (!cell) return;
+
+    const video = cell.querySelector('video');
+    video.srcObject = e.streams[0];
+    cell.classList.add('active');
+
+    // Hide placeholder once video starts playing
+    video.onplaying = () => {
+      cell.querySelector('.placeholder').style.display = 'none';
+    };
+  };
+
+  // ---- Data channel (server-created) ----
+  pc.ondatachannel = e => {
+    const dc = e.channel;
+    if (dc.label === 'status') {
+      dc.onmessage = ev => {
+        try {
+          const status = JSON.parse(ev.data);
+          for (const [label, data] of Object.entries(status)) {
+            updateCellStatus(label, data);
+          }
+        } catch (_) { /* ignore malformed */ }
+      };
+    }
+  };
+
+  // ---- ICE state → reconnect ----
+  pc.oniceconnectionstatechange = () => {
+    const state = pc.iceConnectionState;
+    if (state === 'connected') {
+      setSystem('online', 'live');
+    } else if (['failed','disconnected','closed'].includes(state)) {
+      setSystem('offline', state);
+      pc.close();
+      ws.close();
+      setTimeout(connect, 2000);
+    }
+  };
+
+  // ---- Signalling ----
+  ws.onmessage = async e => {
+    try {
+      const msg = JSON.parse(e.data);
+      if (msg.sdp) {
+        await pc.setRemoteDescription(new RTCSessionDescription(msg));
+        if (msg.type === 'offer') {
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          ws.send(JSON.stringify(answer));
+        }
+      }
+    } catch (err) {
+      console.error('信令错误:', err);
+    }
+  };
+
+  ws.onerror = () => {
+    setSystem('offline', 'ws error');
+    setTimeout(connect, 2000);
+  };
+}
+
+// ============================================================
+// Boot
+// ============================================================
+connect();
+</script>
+
+</body>
+</html>
