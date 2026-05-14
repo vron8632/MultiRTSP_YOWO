@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""多路RTSP WebRTC服务器 — 9路并行
-   HEVC/H.264 CUDA硬解 → NVENC GPU硬编码 → WebRTC
-   全链路GPU：解码(nv12) → 编码(h264_nvenc) 帧不离GPU，无CPU往返
+"""多路RTSP WebRTC服务器 — 9路并行 + YOLO GPU检测
+   HEVC/H.264 CUDA硬解 → 跳帧YOLO(GPU) → NVENC GPU硬编码 → WebRTC
+   全链路GPU：解码(nv12) → 编码(h264_nvenc)，非检测帧零CPU往返
+   检测帧：GPU→CPU→YOLO(GPU)→标注→yuv420p→NVENC，每N帧一次
 
    环境变量:
-     RTSP_FPS_CAP  帧率上限（默认 15）
-     https://github.com/vron8632/MultiRTSP_YOWO.git
+     RTSP_FPS_CAP     帧率上限（默认 15）
+     YOLO_MODEL_PATH  YOLO模型路径（默认 yolo26n.pt）
+     YOLO_INTERVAL    检测间隔帧数（默认 6，即~2.5次/秒 @15fps）
+     YOLO_CONF        置信度阈值（默认 0.25）
+     YOLO_TTL         检测框保留帧数（默认 18，约1.2秒 @15fps）
 """
 import asyncio
 import concurrent.futures
@@ -14,6 +18,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 from urllib.parse import quote
 
@@ -22,11 +27,9 @@ from av.codec.hwaccel import HWAccel, HWDeviceType
 from aiohttp import web, WSMsgType
 from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
 from ultralytics import YOLO
-import cv2
-import numpy as np
 
 # ===================================================================
-# 猴子补丁: NVENC GPU硬编码 + GPU帧直通（零CPU往返）
+# 猴子补丁: NVENC GPU硬编码（零CPU往返）
 # ===================================================================
 import aiortc.codecs.h264 as _h264
 
@@ -39,29 +42,24 @@ def _patched__encode_frame(self, frame, force_keyframe):
         self.buffer_data = b""
         self.buffer_pts = None
         self.codec = None
-
     if force_keyframe:
         frame.pict_type = av.video.frame.PictureType.I
     else:
         frame.pict_type = av.video.frame.PictureType.NONE
-
     if self.codec is None:
-        fmt = frame.format.name  # nv12(cuda帧) 或 yuv420p(cpu帧)
+        fmt = frame.format.name
         try:
             self.codec = av.CodecContext.create("h264_nvenc", "w")
             self.codec.width = frame.width
             self.codec.height = frame.height
             self.codec.bit_rate = self.target_bitrate
-            self.codec.pix_fmt = fmt         # 匹配输入格式 (nv12)
+            self.codec.pix_fmt = fmt
             self.codec.framerate = fractions.Fraction(30, 1)
             self.codec.time_base = fractions.Fraction(1, 30)
-            self.codec.options = {
-                "preset": "p1", "tune": "ll", "rc": "cbr", "delay": "0"}
-            logging.getLogger("rtsp_webrtc").info(
-                "✓ NVENC GPU硬编码 (格式=%s)", fmt)
+            self.codec.options = {"preset": "p1", "tune": "ll", "rc": "cbr", "delay": "0"}
+            logging.getLogger("rtsp_webrtc").info("✓ NVENC GPU硬编码 (格式=%s)", fmt)
         except Exception as e:
-            logging.getLogger("rtsp_webrtc").warning(
-                "NVENC失败(%s)，降级 libx264 ultrafast", e)
+            logging.getLogger("rtsp_webrtc").warning("NVENC失败(%s)，降级 libx264 ultrafast", e)
             self.codec = av.CodecContext.create("libx264", "w")
             self.codec.width = frame.width
             self.codec.height = frame.height
@@ -69,9 +67,7 @@ def _patched__encode_frame(self, frame, force_keyframe):
             self.codec.pix_fmt = "yuv420p"
             self.codec.framerate = fractions.Fraction(30, 1)
             self.codec.time_base = fractions.Fraction(1, 30)
-            self.codec.options = {
-                "preset": "ultrafast", "tune": "zerolatency", "profile": "baseline"}
-
+            self.codec.options = {"preset": "ultrafast", "tune": "zerolatency", "profile": "baseline"}
     data_to_send = b""
     for package in self.codec.encode(frame):
         data_to_send += bytes(package)
@@ -81,7 +77,7 @@ def _patched__encode_frame(self, frame, force_keyframe):
 _h264.H264Encoder._encode_frame = _patched__encode_frame
 
 # ===================================================================
-# 服务器
+# 全局配置
 # ===================================================================
 
 logging.basicConfig(level=logging.INFO)
@@ -93,17 +89,33 @@ RTSP_FILE = os.path.join(ROOT, "测试摄像头地址.txt")
 HW_ACCEL = HWAccel(HWDeviceType.cuda)
 FPS_CAP = int(os.environ.get("RTSP_FPS_CAP", 15))
 
-# 加载 YOLOv26 模型（用于目标检测）
+YOLO_MODEL_PATH = os.environ.get("YOLO_MODEL_PATH", "yolo26n.pt")
+YOLO_INTERVAL = int(os.environ.get("YOLO_INTERVAL", 6))
+YOLO_CONF = float(os.environ.get("YOLO_CONF", 0.25))
+YOLO_TTL = int(os.environ.get("YOLO_TTL", 18))
+YOLO_MODEL = None
+YOLO_LOCK = threading.Lock()
+
 try:
-    YOLO_MODEL = YOLO("yolo26n.pt")
-    logger.info("✓ YOLOv26n 模型已加载")
+    YOLO_MODEL = YOLO(YOLO_MODEL_PATH).to('cuda')
+    # 预热：一次空推理初始化 CUDA context
+    import numpy as np
+    _dummy = np.zeros((64, 64, 3), dtype=np.uint8)
+    with YOLO_LOCK:
+        YOLO_MODEL(_dummy, verbose=False)
+    logger.info("✓ YOLO模型已加载 (GPU, %s)", YOLO_MODEL_PATH)
 except Exception as e:
-    logger.warning(f"⚠ YOLO模型加载失败: {e}，将不使用检测功能")
+    logger.warning("⚠ YOLO模型加载失败: %s", e)
     YOLO_MODEL = None
 
-logger.info("全GPU管线: CUDA硬解 → YOLO检测 → NVENC硬编 | 帧率上限: %d (PyAV %s)",
-            FPS_CAP, av.__version__)
+logger.info("全GPU管线: CUDA硬解 → 跳帧YOLO(GPU) → NVENC硬编 | 帧率上限:%d | "
+            "检测间隔:%d帧 | TTL:%d帧 (PyAV %s)",
+            FPS_CAP, YOLO_INTERVAL, YOLO_TTL, av.__version__)
 
+
+# ===================================================================
+# 工具
+# ===================================================================
 
 def load_camera_urls(path):
     urls = []
@@ -121,8 +133,17 @@ def load_camera_urls(path):
     return urls
 
 
+# ===================================================================
+# CameraStreamTrack: GPU直通 + 跳帧YOLO + 框保持
+# ===================================================================
+
 class CameraStreamTrack(VideoStreamTrack):
-    """RTSP → CUDA硬解 → GPU帧直出（不 transfer 到CPU）"""
+    """RTSP → CUDA硬解 → 跳帧YOLO检测 → NVENC硬编码
+
+    非检测帧: GPU帧(nv12) 直通 NVENC，零CPU开销
+    检测帧:   GPU→CPU(rgb24) → YOLO(GPU推理) → 标注 → yuv420p → NVENC
+    框保持:   非检测帧复用上次标注帧，保持视觉连贯性
+    """
 
     kind = "video"
 
@@ -130,7 +151,10 @@ class CameraStreamTrack(VideoStreamTrack):
         super().__init__()
         self.rtsp_url = rtsp_url
         self.label = label
+
+        # 统计
         self._frame_count = 0
+        self._detect_count = 0
         self._fps = 0.0
         self._last_fps_update = time.monotonic()
         self._last_frame_time = 0.0
@@ -138,8 +162,16 @@ class CameraStreamTrack(VideoStreamTrack):
         self._src_width = 0
         self._src_height = 0
         self._gpu_direct = False
+
+        # 跳帧检测
+        self._frame_seq = 0               # 全局帧序号
+        self._last_detection_frame = None  # 上次标注帧 (av.VideoFrame)
+        self._last_detection_seq = -999    # 上次检测时的帧序号
+
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         self._open()
+
+    # ---- 连接 ----
 
     def _open(self):
         self.container = av.open(
@@ -153,52 +185,61 @@ class CameraStreamTrack(VideoStreamTrack):
                     self.label, self._src_width, self._src_height,
                     self.video_stream.codec_context.name)
 
+    # ---- 解码 + 跳帧检测 ----
+
+    def _run_detection(self, frame):
+        """GPU帧 → YOLO检测 → 标注帧 (av.VideoFrame yuv420p)"""
+        try:
+            img_rgb = frame.to_ndarray(format="rgb24")
+            with YOLO_LOCK:
+                results = YOLO_MODEL(img_rgb, verbose=False,
+                                     conf=YOLO_CONF, iou=0.45)
+            annotated = results[0].plot()
+            out = av.VideoFrame.from_ndarray(annotated, format="bgr24")
+            out = out.reformat(format="yuv420p")
+            out.pts = frame.pts
+            out.time_base = frame.time_base
+            return out
+        except Exception as e:
+            logger.debug("[%s] YOLO检测失败: %s", self.label, e)
+            return None
+
     def _decode_one_frame(self):
-        """解码一帧并进行YOLO检测（如果模型可用）"""
         for packet in self.container.demux(self.video_stream):
             try:
                 for frame in packet.decode():
+                    self._frame_seq += 1
+
                     if not self._gpu_direct:
                         self._gpu_direct = True
-                        logger.info("[%s] GPU帧直通 (格式=%s 不离GPU)",
+                        logger.info("[%s] GPU帧直通 (格式=%s)",
                                     self.label, frame.format.name)
-                    
-                    # 如果有YOLO模型且帧是GPU格式，进行检测
-                    if YOLO_MODEL is not None:
-                        try:
-                            # GPU帧 → CPU numpy数组 (RGB)
-                            img_rgb = frame.to_ndarray(format="rgb24")
-                            
-                            # YOLO检测
-                            results = YOLO_MODEL(img_rgb, verbose=False, conf=0.5)
-                            
-                            # 绘制检测结果到图像上
-                            annotated_frame = results[0].plot()
-                            
-                            # numpy数组 → av.VideoFrame (yuv420p)
-                            new_frame = av.VideoFrame.from_ndarray(annotated_frame, format="bgr24")
-                            new_frame = new_frame.reformat(format="yuv420p")
-                            new_frame.pts = frame.pts
-                            new_frame.time_base = frame.time_base
-                            return new_frame
-                        except Exception as e:
-                            # 如果检测失败，返回原帧
-                            logger.debug(f"[{self.label}] YOLO检测失败: {e}，返回原帧")
-                            # 确保返回yuv420p格式
-                            if frame.format.name != 'yuv420p':
-                                new_frame = frame.reformat(format="yuv420p")
-                                new_frame.pts = frame.pts
-                                new_frame.time_base = frame.time_base
-                                return new_frame
-                            return frame
-                    else:
-                        # 没有YOLO模型，直接返回原帧
-                        if frame.format.name != 'yuv420p':
-                            new_frame = frame.reformat(format="yuv420p")
-                            new_frame.pts = frame.pts
-                            new_frame.time_base = frame.time_base
-                            return new_frame
-                        return frame
+
+                    # --- 判断是否需要检测 ---
+                    need_detect = (
+                        YOLO_MODEL is not None
+                        and self._frame_seq % YOLO_INTERVAL == 0
+                    )
+
+                    if need_detect:
+                        annotated = self._run_detection(frame)
+                        if annotated is not None:
+                            self._detect_count += 1
+                            self._last_detection_frame = annotated
+                            self._last_detection_seq = self._frame_seq
+                            return annotated
+                        # 检测失败，继续走非检测逻辑
+
+                    # --- 框保持：复用上次标注帧 ---
+                    if (self._last_detection_frame is not None
+                            and self._frame_seq - self._last_detection_seq < YOLO_TTL):
+                        self._last_detection_frame.pts = frame.pts
+                        self._last_detection_frame.time_base = frame.time_base
+                        return self._last_detection_frame
+
+                    # --- 非检测帧：GPU直通（零CPU） ---
+                    return frame
+
             except av.AVError:
                 continue
 
@@ -208,7 +249,12 @@ class CameraStreamTrack(VideoStreamTrack):
         except Exception:
             pass
         self._gpu_direct = False
+        self._frame_seq = 0
+        self._last_detection_frame = None
+        self._last_detection_seq = -999
         self._open()
+
+    # ---- 异步 recv ----
 
     async def recv(self):
         loop = asyncio.get_event_loop()
@@ -247,9 +293,9 @@ class CameraStreamTrack(VideoStreamTrack):
         }
 
 
-# ---------------------------------------------------------------------------
+# ===================================================================
 # HTTP
-# ---------------------------------------------------------------------------
+# ===================================================================
 
 async def index(request):
     with open(os.path.join(ROOT, "index.html"), "r", encoding="utf-8") as f:
@@ -266,17 +312,9 @@ async def ws_handler(request):
     for url in cameras:
         m = re.search(r'@([\d.]+):', url)
         label = f"cam-{m.group(1)}" if m else "cam-unknown"
-        
-        logger.info("[%s] 正在连接: %s", label, url.split('@')[-1])
-        
         track = CameraStreamTrack(url, label=label)
         tracks[label] = track
-        
-        # 为每个track创建独立的sender，确保stream区分
         sender = pc.addTrack(track)
-        logger.info("[%s] Track已添加 (id=%s, kind=%s)", label, track.id, track.kind)
-        
-        # 强制 H.264（禁用 VP8）
         try:
             caps = sender.getCapabilities()
             if caps and caps.codecs:
@@ -284,9 +322,9 @@ async def ws_handler(request):
                         if "H264" in c.mimeType.upper()]
                 if h264:
                     sender.transceiver.setCodecPreferences(h264)
-                    logger.info("[%s] 编码: H.264", label)
         except Exception:
             pass
+        logger.info("已添加 Track: %s", label)
 
     channel = pc.createDataChannel("status")
 
