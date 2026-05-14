@@ -21,6 +21,9 @@ import av
 from av.codec.hwaccel import HWAccel, HWDeviceType
 from aiohttp import web, WSMsgType
 from aiortc import RTCPeerConnection, RTCSessionDescription, VideoStreamTrack
+from ultralytics import YOLO
+import cv2
+import numpy as np
 
 # ===================================================================
 # 猴子补丁: NVENC GPU硬编码 + GPU帧直通（零CPU往返）
@@ -90,7 +93,15 @@ RTSP_FILE = os.path.join(ROOT, "测试摄像头地址.txt")
 HW_ACCEL = HWAccel(HWDeviceType.cuda)
 FPS_CAP = int(os.environ.get("RTSP_FPS_CAP", 15))
 
-logger.info("全GPU管线: CUDA硬解 → NVENC硬编 | 帧率上限: %d (PyAV %s)",
+# 加载 YOLOv26 模型（用于目标检测）
+try:
+    YOLO_MODEL = YOLO("yolo26n.pt")
+    logger.info("✓ YOLOv26n 模型已加载")
+except Exception as e:
+    logger.warning(f"⚠ YOLO模型加载失败: {e}，将不使用检测功能")
+    YOLO_MODEL = None
+
+logger.info("全GPU管线: CUDA硬解 → YOLO检测 → NVENC硬编 | 帧率上限: %d (PyAV %s)",
             FPS_CAP, av.__version__)
 
 
@@ -143,6 +154,7 @@ class CameraStreamTrack(VideoStreamTrack):
                     self.video_stream.codec_context.name)
 
     def _decode_one_frame(self):
+        """解码一帧并进行YOLO检测（如果模型可用）"""
         for packet in self.container.demux(self.video_stream):
             try:
                 for frame in packet.decode():
@@ -150,8 +162,43 @@ class CameraStreamTrack(VideoStreamTrack):
                         self._gpu_direct = True
                         logger.info("[%s] GPU帧直通 (格式=%s 不离GPU)",
                                     self.label, frame.format.name)
-                    # 不 reformat —— GPU帧直接返回给NVENC
-                    return frame
+                    
+                    # 如果有YOLO模型且帧是GPU格式，进行检测
+                    if YOLO_MODEL is not None:
+                        try:
+                            # GPU帧 → CPU numpy数组 (RGB)
+                            img_rgb = frame.to_ndarray(format="rgb24")
+                            
+                            # YOLO检测
+                            results = YOLO_MODEL(img_rgb, verbose=False, conf=0.5)
+                            
+                            # 绘制检测结果到图像上
+                            annotated_frame = results[0].plot()
+                            
+                            # numpy数组 → av.VideoFrame (yuv420p)
+                            new_frame = av.VideoFrame.from_ndarray(annotated_frame, format="bgr24")
+                            new_frame = new_frame.reformat(format="yuv420p")
+                            new_frame.pts = frame.pts
+                            new_frame.time_base = frame.time_base
+                            return new_frame
+                        except Exception as e:
+                            # 如果检测失败，返回原帧
+                            logger.debug(f"[{self.label}] YOLO检测失败: {e}，返回原帧")
+                            # 确保返回yuv420p格式
+                            if frame.format.name != 'yuv420p':
+                                new_frame = frame.reformat(format="yuv420p")
+                                new_frame.pts = frame.pts
+                                new_frame.time_base = frame.time_base
+                                return new_frame
+                            return frame
+                    else:
+                        # 没有YOLO模型，直接返回原帧
+                        if frame.format.name != 'yuv420p':
+                            new_frame = frame.reformat(format="yuv420p")
+                            new_frame.pts = frame.pts
+                            new_frame.time_base = frame.time_base
+                            return new_frame
+                        return frame
             except av.AVError:
                 continue
 
