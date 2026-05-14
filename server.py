@@ -219,9 +219,16 @@ async def ws_handler(request):
     for url in cameras:
         m = re.search(r'@([\d.]+):', url)
         label = f"cam-{m.group(1)}" if m else "cam-unknown"
+        
+        logger.info("[%s] 正在连接: %s", label, url.split('@')[-1])
+        
         track = CameraStreamTrack(url, label=label)
         tracks[label] = track
+        
+        # 为每个track创建独立的sender，确保stream区分
         sender = pc.addTrack(track)
+        logger.info("[%s] Track已添加 (id=%s, kind=%s)", label, track.id, track.kind)
+        
         # 强制 H.264（禁用 VP8）
         try:
             caps = sender.getCapabilities()
@@ -233,7 +240,6 @@ async def ws_handler(request):
                     logger.info("[%s] 编码: H.264", label)
         except Exception:
             pass
-        logger.info("已添加 Track: %s", label)
 
     channel = pc.createDataChannel("status")
 

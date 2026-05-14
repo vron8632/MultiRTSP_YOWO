@@ -368,12 +368,31 @@ async function connect() {
     if (!cell) return;
 
     const video = cell.querySelector('video');
-    video.srcObject = e.streams[0];
+    const camLabel = cell.dataset.label;
+    
+    // 关键修复：为每个track创建独立的MediaStream
+    // 这样浏览器才能正确区分不同的视频流
+    const stream = new MediaStream();
+    stream.addTrack(e.track);
+    video.srcObject = stream;
+    
     cell.classList.add('active');
 
+    console.log(`✅ Track ${idx} → ${camLabel}:`, {
+      kind: e.track.kind,
+      id: e.track.id,
+      label: camLabel,
+      streamId: stream.id
+    });
+    
     // Hide placeholder once video starts playing
     video.onplaying = () => {
+      console.log(`▶️  ${camLabel} 开始播放`);
       cell.querySelector('.placeholder').style.display = 'none';
+    };
+    
+    video.onerror = (err) => {
+      console.error(`❌ ${camLabel} 视频错误:`, err);
     };
   };
 
